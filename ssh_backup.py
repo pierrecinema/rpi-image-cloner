@@ -245,10 +245,12 @@ def _verify_clone(ssh, password, device, log):
             "awk '$3==\"swap\" && substr($1,1,1)==\"/\" && substr($1,1,5)!=\"/dev/\" {print $1; exit}' "
             f"{vr}/etc/fstab 2>/dev/null").strip()
         swap_src_kb = 0
+        swap_dst_kb = 0
         if swap_path:
             sz = _exec_out(ssh, password, f"stat -c %s {swap_path} 2>/dev/null").strip()
             swap_src_kb = int(sz) // 1024 if sz.isdigit() else 0
             dst = _exec_out(ssh, password, f"stat -c %s {vr}{swap_path} 2>/dev/null").strip()
+            swap_dst_kb = int(dst) // 1024 if dst.isdigit() else 0
             kind = _exec_out(ssh, password, f"blkid -o value -s TYPE {vr}{swap_path} 2>/dev/null").strip()
             dst_mb = int(dst) // (1024 * 1024) if dst.isdigit() else 0
             src_mb = swap_src_kb // 1024
@@ -264,7 +266,8 @@ def _verify_clone(ssh, password, device, log):
         used_dst = _exec_out(ssh, password, f"df -k {vr} | tail -1 | awk '{{print $3}}'").strip()
         content_ok, detail = None, ''
         if used_src.isdigit() and used_dst.isdigit():
-            expect = max(1, int(used_src) - swap_src_kb)
+            # Erwartung: Belegung der Quelle ohne deren Swap-Datei, plus die Swap-Datei, die die Kopie hat
+            expect = max(1, int(used_src) - swap_src_kb + swap_dst_kb)
             ratio = int(used_dst) / expect
             content_ok = h_src == h_dst and 0.85 <= ratio <= 1.15
             detail = f"Hostname {h_dst or '?'}, Belegung {int(used_dst) / 1024 / 1024:.1f} GB von erwartet {expect / 1024 / 1024:.1f} GB"

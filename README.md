@@ -226,7 +226,7 @@ After the copy has finished, the tool checks the backup card **read-only and wit
 | `fstab` | the `/` and `/boot/firmware` entries point to the backup card's partitions |
 | Boot partition | kernel, `config.txt`, `cmdline.txt` exist; file names and sizes equal the running Pi's `/boot/firmware` |
 | Swap file | if `fstab` names a swap *file*: it exists, has a swap signature and about the same size as on the source (otherwise "not applicable") |
-| Content | hostname equals the source; used space is within ±15 % of the source (minus the swap file) |
+| Content | hostname equals the source; used space is within ±15 % of the source (swap file of the source replaced by the one on the copy) |
 | File systems | `e2fsck -fn` (ext4) and `fsck.vfat -n` (read-only, runs on the backup card, not on the running system) |
 
 Notes:
