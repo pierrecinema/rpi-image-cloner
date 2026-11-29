@@ -1,3 +1,5 @@
+import os
+import urllib.request
 import paramiko
 import threading
 import queue
@@ -126,6 +128,197 @@ def _progress_monitor(pi, password, log_queue, stop_event, started_at):
         pass
 
 
+def _ensure_swapfile(ssh, password, root_mnt, log):
+    """Legt eine in /etc/fstab eingetragene Swap-Datei auf der Zielkarte an, falls sie fehlt.
+
+    rpi-clone schliesst die Swap-Datei aus und verlaesst sich darauf, dass dphys-swapfile sie beim
+    Start neu anlegt. Wird der Swap stattdessen ueber fstab eingebunden (dphys-swapfile aus), fehlt
+    die Datei in der Kopie. Dann wuerde die Kopie ohne Swap-Datei starten."""
+    try:
+        swap_path = _exec_out(ssh, password,
+            "awk '$3==\"swap\" && substr($1,1,1)==\"/\" && substr($1,1,5)!=\"/dev/\" {print $1; exit}' "
+            f"{root_mnt}/etc/fstab 2>/dev/null").strip()
+        if not swap_path:
+            return
+        target = f"{root_mnt}{swap_path}"
+        if _exec_out(ssh, password, f"test -s {target} && echo ja || echo nein").strip() == 'ja':
+            log(f"[POST-FIX] Swap-Datei {swap_path} vorhanden")
+            return
+        size_b = _exec_out(ssh, password, f"stat -c %s {swap_path} 2>/dev/null").strip()
+        size_mb = int(size_b) // (1024 * 1024) if size_b.isdigit() and int(size_b) > 0 else 4096
+        size_mb = max(256, min(size_mb, 16384))
+        free_mb = _exec_out(ssh, password, f"df -m --output=avail {root_mnt} | tail -1").strip()
+        if not free_mb.isdigit() or int(free_mb) < size_mb + 2048:
+            log(f"[POST-FIX] Swap-Datei {swap_path} fehlt, aber zu wenig Platz ({free_mb} MB frei) — nicht angelegt")
+            return
+        log(f"[POST-FIX] Swap-Datei {swap_path} fehlt (rpi-clone schliesst sie aus) — lege {size_mb} MiB an...")
+        _exec_out(ssh, password, f"mkdir -p $(dirname {target})")
+        _exec_out(ssh, password, f"dd if=/dev/zero of={target} bs=1M count={size_mb} conv=fsync 2>/dev/null")
+        _exec_out(ssh, password, f"chmod 600 {target}; chown root:root {target}")
+        out = _exec_out(ssh, password, f"mkswap {target} 2>&1 | head -2")
+        log(f"[POST-FIX] Swap-Datei angelegt ({size_mb} MiB): {out.splitlines()[0] if out else 'ok'}")
+    except Exception as e:
+        log(f"[POST-FIX] Swap-Datei: Fehler {e}")
+
+
+def _setting(key, default=''):
+    """Liest eine Einstellung aus der settings-Tabelle, sonst aus der Umgebungsvariable (KEY in Grossbuchstaben)."""
+    try:
+        conn = get_db()
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        conn.close()
+        if row and row['value'] not in (None, ''):
+            return row['value']
+    except Exception:
+        pass
+    return os.environ.get(key.upper(), default)
+
+
+def _verify_clone(ssh, password, device, log):
+    """Prueft die fertige Kopie, ohne neu zu starten (Quelle ist der laufende Pi).
+
+    Gibt eine Liste (Name, ok, Detail) zurueck. ok=True: bestanden, ok=False: Fehler,
+    ok=None: nicht pruefbar (zaehlt nicht als Fehler). Die Kopie wird nur lesend eingehaengt."""
+    results = []
+
+    def add(name, ok, detail=''):
+        results.append((name, ok, detail))
+        mark = '✅' if ok else ('❌' if ok is False else '➖')
+        log(f"[PRÜFUNG] {mark} {name}" + (f" — {detail}" if detail else ''))
+
+    part1, part2 = _part(device, 1), _part(device, 2)
+    vb, vr = '/tmp/_vfy_boot', '/tmp/_vfy_root'
+
+    def blk(dev, field):
+        return _exec_out(ssh, password, f"blkid -o value -s {field} {dev} 2>/dev/null").strip()
+
+    def fstab_dev(mountpoint):
+        return _exec_out(ssh, password,
+            f"awk '$1 !~ /^#/ && $2==\"{mountpoint}\" {{print $1; exit}}' {vr}/etc/fstab 2>/dev/null").strip()
+
+    try:
+        _exec_out(ssh, password, "sync; sleep 2")
+        t1, t2 = blk(part1, 'TYPE'), blk(part2, 'TYPE')
+        u1, u2 = blk(part1, 'PARTUUID'), blk(part2, 'PARTUUID')
+        add('Partitionen', t1 == 'vfat' and t2 == 'ext4' and bool(u1) and bool(u2),
+            f"{part1}: {t1 or '?'}, {part2}: {t2 or '?'}")
+
+        _exec_out(ssh, password,
+            f"mkdir -p {vb} {vr}; umount {vb} {vr} 2>/dev/null; "
+            f"mount -o ro,noexec,nosuid {part1} {vb}; mount -o ro,noexec,nosuid {part2} {vr}")
+        mounted = _exec_out(ssh, password,
+            f"mountpoint -q {vb} && mountpoint -q {vr} && echo ja || echo nein").strip() == 'ja'
+        if not mounted:
+            add('Kopie einhängbar', False, 'Partitionen konnten nicht lesend eingehängt werden')
+            return results
+
+        # 1) Start-Kennung: cmdline.txt zeigt auf die Root-Partition der Kopie
+        cmdline = _exec_out(ssh, password, f"cat {vb}/cmdline.txt 2>/dev/null").strip()
+        add('Start-Kennung (cmdline.txt)', bool(u2) and f"root=PARTUUID={u2}" in cmdline,
+            f"root=PARTUUID={u2}" if u2 else 'keine PARTUUID')
+
+        # 2) fstab: Boot- und Root-Eintrag zeigen auf die Partitionen der Kopie
+        def matches(entry, part, partuuid):
+            if not entry:
+                return False
+            if entry.startswith('PARTUUID='):
+                return entry == f"PARTUUID={partuuid}"
+            if entry.startswith('UUID='):
+                return entry == f"UUID={blk(part, 'UUID')}"
+            return entry == part
+        root_e = fstab_dev('/')
+        boot_e = fstab_dev('/boot/firmware') or fstab_dev('/boot')
+        add('fstab (Root/Boot)', matches(root_e, part2, u2) and matches(boot_e, part1, u1),
+            f"/ → {root_e or '?'}, boot → {boot_e or '?'}")
+
+        # 3) Boot-Partition: Dateien wie auf dem laufenden System, Kernel und Konfiguration vorhanden
+        have = _exec_out(ssh, password,
+            f"ls {vb}/kernel*.img >/dev/null 2>&1 && test -s {vb}/config.txt && test -s {vb}/cmdline.txt && echo ja || echo nein").strip()
+        diff_n = _exec_out(ssh, password,
+            f"diff <(cd /boot/firmware && find . -type f -printf '%P %s\\n' | sort) "
+            f"<(cd {vb} && find . -type f -printf '%P %s\\n' | sort) | grep -c '^[<>]'").strip()
+        add('Boot-Partition', have == 'ja' and diff_n == '0',
+            f"Kernel/Konfiguration {'vorhanden' if have == 'ja' else 'FEHLT'}, Abweichungen zur Quelle: {diff_n or '?'}")
+
+        # 4) Swap-Datei (nur wenn fstab eine Datei als Swap nennt)
+        swap_path = _exec_out(ssh, password,
+            "awk '$3==\"swap\" && substr($1,1,1)==\"/\" && substr($1,1,5)!=\"/dev/\" {print $1; exit}' "
+            f"{vr}/etc/fstab 2>/dev/null").strip()
+        swap_src_kb = 0
+        if swap_path:
+            sz = _exec_out(ssh, password, f"stat -c %s {swap_path} 2>/dev/null").strip()
+            swap_src_kb = int(sz) // 1024 if sz.isdigit() else 0
+            dst = _exec_out(ssh, password, f"stat -c %s {vr}{swap_path} 2>/dev/null").strip()
+            kind = _exec_out(ssh, password, f"blkid -o value -s TYPE {vr}{swap_path} 2>/dev/null").strip()
+            dst_mb = int(dst) // (1024 * 1024) if dst.isdigit() else 0
+            src_mb = swap_src_kb // 1024
+            add('Swap-Datei', kind == 'swap' and dst_mb >= max(256, int(src_mb * 0.9)),
+                f"{swap_path}: {dst_mb} MiB, Typ {kind or 'keine Swap-Signatur'} (Quelle {src_mb} MiB)")
+        else:
+            add('Swap-Datei', None, 'kein Datei-Swap in fstab (z. B. dphys-swapfile legt sie beim Start an)')
+
+        # 5) Inhalt: Hostname und Belegung passen zur Quelle
+        h_src = _exec_out(ssh, password, "cat /etc/hostname 2>/dev/null").strip()
+        h_dst = _exec_out(ssh, password, f"cat {vr}/etc/hostname 2>/dev/null").strip()
+        used_src = _exec_out(ssh, password, "df -k / | tail -1 | awk '{print $3}'").strip()
+        used_dst = _exec_out(ssh, password, f"df -k {vr} | tail -1 | awk '{{print $3}}'").strip()
+        content_ok, detail = None, ''
+        if used_src.isdigit() and used_dst.isdigit():
+            expect = max(1, int(used_src) - swap_src_kb)
+            ratio = int(used_dst) / expect
+            content_ok = h_src == h_dst and 0.85 <= ratio <= 1.15
+            detail = f"Hostname {h_dst or '?'}, Belegung {int(used_dst) / 1024 / 1024:.1f} GB von erwartet {expect / 1024 / 1024:.1f} GB"
+        add('Inhalt', content_ok, detail)
+
+        # 6) Dateisysteme pruefen (nur lesend, auf der Backup-Karte, nicht auf dem laufenden System)
+        _exec_out(ssh, password, f"umount {vb} {vr} 2>/dev/null; true")
+        if _setting('verify_fsck', '1') != '0':
+            ext = _exec_out(ssh, password, f"timeout 1500 e2fsck -fn {part2} >/dev/null 2>&1; echo $?").strip()
+            fat = _exec_out(ssh, password, f"timeout 300 fsck.vfat -n {part1} >/dev/null 2>&1; echo $?").strip()
+            add('Dateisysteme (fsck, nur lesend)', ext == '0' and fat == '0', f"ext4 Exit {ext}, vfat Exit {fat}")
+        else:
+            add('Dateisysteme (fsck, nur lesend)', None, 'deaktiviert (verify_fsck=0)')
+    except Exception as e:
+        add('Prüfung', False, f"Fehler bei der Prüfung: {e}")
+    finally:
+        try:
+            _exec_out(ssh, password, f"umount {vb} {vr} 2>/dev/null; true")
+        except Exception:
+            pass
+    return results
+
+
+def _notify(pi, status, duration, results, hint, log):
+    """Schickt EINE Meldung (Ergebnis + Pruefung) an openHAB. openHAB leitet sie an Pushover und Telegram weiter.
+
+    Einstellungen (Tabelle settings oder Umgebungsvariable): notify_openhab_url (leer = aus),
+    notify_openhab_item (Standard Backup_Meldung), notify_openhab_token (optional)."""
+    url = (_setting('notify_openhab_url', '') or '').rstrip('/')
+    if not url:
+        return
+    item = _setting('notify_openhab_item', 'Backup_Meldung')
+    token = _setting('notify_openhab_token', '')
+    try:
+        icon = {'success': '✅', 'cancelled': '⛔'}.get(status, '❌')
+        head = {'success': 'Backup erfolgreich und geprüft',
+                'cancelled': 'Backup abgebrochen'}.get(status, 'Backup FEHLGESCHLAGEN oder Prüfung nicht bestanden')
+        lines = [f"{icon} Backup {pi['name']}", f"{head} ({max(0, duration) // 60} Min)"]
+        for name, ok, detail in results:
+            mark = '✅' if ok else ('❌' if ok is False else '➖')
+            lines.append(f"{mark} {name}" + (f": {detail}" if detail else ''))
+        if status != 'success' and hint:
+            lines.append(f"Hinweis: {hint}")
+        body = "\n".join(lines).encode('utf-8')
+        headers = {'Content-Type': 'text/plain; charset=utf-8', 'Accept': 'application/json'}
+        if token:
+            headers['Authorization'] = f"Bearer {token}"
+        req = urllib.request.Request(f"{url}/rest/items/{item}", data=body, method='POST', headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            log(f"[MELDUNG] an openHAB gesendet (HTTP {r.status})")
+    except Exception as e:
+        log(f"[MELDUNG] konnte nicht gesendet werden: {e}")
+
+
 def _fix_boot(ssh, password, device, log):
     """Post-backup fix: ensure boot partition has files and cmdline.txt has correct PARTUUID."""
     try:
@@ -184,6 +377,10 @@ def _fix_boot(ssh, password, device, log):
             _exec_out(ssh, password,
                 f"sed -i 's/PARTUUID=[a-f0-9-]*/PARTUUID={partuuid}/2' /tmp/_rootfix/etc/fstab")
             log(f"[POST-FIX] fstab korrigiert → {part1_uuid} / {partuuid}")
+
+        # Swap-Datei der Quelle auf der Zielkarte sicherstellen (siehe _ensure_swapfile)
+        _ensure_swapfile(ssh, password, "/tmp/_rootfix", log)
+
         _exec_out(ssh, password, f"umount /tmp/_rootfix 2>/dev/null; true")
 
         _exec_out(ssh, password, "sync")
@@ -216,6 +413,8 @@ def _backup_worker(pi_id, backup_id, pi, safe_mode, log_queue):
     monitor_thread.start()
 
     status = 'error'
+    results = []   # Ergebnisse der Pruefung der fertigen Kopie
+    hint = ''      # kurzer Hinweis fuer die Meldung bei Fehlern
     try:
         ssh = _connect(pi, password)
         log(f"[{_ts()}] Verbunden mit {pi['ip']}")
@@ -283,11 +482,22 @@ def _backup_worker(pi_id, backup_id, pi, safe_mode, log_queue):
                 log(f"[{_ts()}] Starte Docker Container...")
                 _exec(ssh, password, "docker start $(docker ps -a -q) 2>/dev/null; true", log)
 
+            verified = False
             if exit_code == 0 and not clone_aborted:
                 _fix_boot(ssh, password, device, log)
+                log(f"[{_ts()}] Prüfe die fertige Kopie (ohne Neustart, nur lesend)...")
+                results = _verify_clone(ssh, password, device, log)
+                verified = all(ok is not False for _, ok, _ in results)
+                if not verified:
+                    hint = 'Kopie erstellt, aber Prüfung nicht bestanden: ' + ', '.join(
+                        n for n, ok, _ in results if ok is False)
+            else:
+                hint = ' | '.join(l for l in clone_output[-3:] if l.strip())[:300]
 
-            status = 'success' if (exit_code == 0 and not clone_aborted) else 'error'
-            result_msg = 'erfolgreich abgeschlossen' if exit_code == 0 else f'fehlgeschlagen (Exit {exit_code})'
+            status = 'success' if (exit_code == 0 and not clone_aborted and verified) else 'error'
+            result_msg = ('erfolgreich abgeschlossen und geprüft' if status == 'success'
+                          else (f'fehlgeschlagen (Exit {exit_code})' if exit_code != 0
+                                else 'erstellt, aber die Prüfung wurde nicht bestanden'))
             log(f"[{_ts()}] Backup {result_msg}")
             if exit_code == 0:
                 log_queue.put("[FORTSCHRITT] 100% ▕████████████████████▏ Backup abgeschlossen")
@@ -296,6 +506,7 @@ def _backup_worker(pi_id, backup_id, pi, safe_mode, log_queue):
 
     except Exception as e:
         log(f"[FEHLER] {e}")
+        hint = str(e)[:300]
     finally:
         stop_monitor.set()
         monitor_thread.join(timeout=5)
@@ -309,6 +520,11 @@ def _backup_worker(pi_id, backup_id, pi, safe_mode, log_queue):
         conn.commit()
         conn.close()
         active_backups[pi_id]['status'] = status
+        # Eine einzige Meldung mit Ergebnis und Pruefung (Pushover und Telegram ueber openHAB)
+        try:
+            _notify(pi, status, duration, results, hint, log)
+        except Exception:
+            pass
         log_queue.put(None)
         active_backups.pop(pi_id, None)
 
