@@ -46,7 +46,22 @@ def run_backup(pi_id: int, safe_mode: bool = False):
     return True, backup_id
 
 
-def _progress_monitor(pi, password, log_queue, stop_event, started_at):
+def _ensure_source_boot(ssh, password, log):
+    """Haengt /boot/firmware des laufenden Systems wieder ein, falls es waehrend des Klonens ausgehaengt wurde."""
+    # rpi-clone uebertraegt kurz die Disk-ID der Quelle aufs Ziel, systemd haengt dabei teils die Boot-Partition aus.
+    # Eingehaengt wird ueber das Geraet der Root-Disk, nicht ueber PARTUUID, die in diesem Moment doppelt sein kann.
+    out = _exec_out(ssh, password,
+        "if awk '$1 !~ /^#/ && $2==\"/boot/firmware\"' /etc/fstab | grep -q . "
+        "&& ! mountpoint -q /boot/firmware; then "
+        "systemctl daemon-reload; r=$(findmnt -no SOURCE /); "
+        "mount \"${r%[0-9]}1\" /boot/firmware && echo BOOT_NEU || echo BOOT_FEHLER; fi")
+    if 'BOOT_NEU' in out:
+        log(f"[{_ts()}] [HINWEIS] /boot/firmware war ausgehängt — wieder eingehängt")
+    elif 'BOOT_FEHLER' in out:
+        log(f"[{_ts()}] [WARNUNG] /boot/firmware ist ausgehängt und liess sich nicht einhängen: {out[-200:]}")
+
+
+def _progress_monitor(pi, password, log_queue, stop_event, started_at, log):
     """Separate SSH connection to monitor backup progress every 15s."""
     try:
         ssh2 = _connect(pi, password)
@@ -83,6 +98,8 @@ def _progress_monitor(pi, password, log_queue, stop_event, started_at):
             elapsed = (datetime.now() - started_at).total_seconds()
             elapsed_m = int(elapsed // 60)
             elapsed_s = int(elapsed % 60)
+
+            _ensure_source_boot(ssh2, password, log)
 
             # Check /mnt/clone is a DIFFERENT filesystem than /
             clone_dev = _exec_out(ssh2, password,
@@ -410,7 +427,7 @@ def _backup_worker(pi_id, backup_id, pi, safe_mode, log_queue):
     stop_monitor = threading.Event()
     monitor_thread = threading.Thread(
         target=_progress_monitor,
-        args=(pi, password, log_queue, stop_monitor, started_at),
+        args=(pi, password, log_queue, stop_monitor, started_at, log),
         daemon=True
     )
     monitor_thread.start()
@@ -467,6 +484,12 @@ def _backup_worker(pi_id, backup_id, pi, safe_mode, log_queue):
             log(decoded)
 
         cancelled = active_backups.get(pi_id, {}).get('cancel', False)
+
+        # Vor Nachbearbeitung und Pruefung, auch bei Abbruch: Quelle wieder vollstaendig
+        try:
+            _ensure_source_boot(ssh, password, log)
+        except Exception as e:
+            log(f"[{_ts()}] [WARNUNG] Boot-Partition der Quelle nicht prüfbar: {e}")
 
         if cancelled:
             try:
