@@ -215,6 +215,8 @@ The **Verlauf** (history) card shows 10 runs at a time; scroll inside the card t
 
 The backup will now run automatically every week at the chosen time.
 
+> Up to v1.19.3 weekly runs started **one day later** than the selected weekday (APScheduler counts from Monday = 0, crontab from Sunday = 0). Since v1.19.4 the selected day is the day it runs; stored schedules need no change.
+
 ---
 
 ## ✅ Verification after every backup

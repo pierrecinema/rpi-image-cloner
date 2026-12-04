@@ -24,13 +24,45 @@ def _load_jobs():
         _add_job(pi['id'], pi['name'], pi['schedule_cron'], bool(pi['safe_mode']))
 
 
+_WEEKDAYS = ('sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat')
+
+
+def _cron_trigger(cron_expr):
+    """CronTrigger für eine normale Crontab-Zeile (Wochentag: 0/7 = Sonntag, 1 = Montag).
+
+    APScheduler zählt Wochentage ab Montag = 0. from_crontab() reicht die Zahlen
+    unverändert durch, wodurch jeder Lauf einen Tag zu spät startet. Darum werden
+    Zahlen hier in Wochentagsnamen übersetzt.
+    """
+    fields = cron_expr.split()
+    if len(fields) != 5:
+        raise ValueError(f"Ungültiger Cron-Ausdruck: {cron_expr!r}")
+    minute, hour, day, month, weekday = fields
+    if weekday != '*' and not any(c.isalpha() for c in weekday):
+        days = set()
+        for part in weekday.split(','):
+            span, _, step = part.partition('/')
+            if span == '*':
+                first, last = 0, 6
+            elif '-' in span:
+                first, last = (int(x) for x in span.split('-'))
+            else:
+                first = int(span)
+                last = 7 if step else first
+            if not 0 <= first <= last <= 7:
+                raise ValueError(f"Ungültiger Wochentag: {part!r}")
+            days.update(n % 7 for n in range(first, last + 1, int(step or 1)))
+        weekday = ','.join(_WEEKDAYS[n] for n in sorted(days))
+    return CronTrigger(minute=minute, hour=hour, day=day, month=month, day_of_week=weekday)
+
+
 def _add_job(pi_id, name, cron_expr, safe_mode):
     try:
         if cron_expr and cron_expr.startswith('once:'):
             dt = datetime.fromisoformat(cron_expr[5:])
             trigger = DateTrigger(run_date=dt)
         else:
-            trigger = CronTrigger.from_crontab(cron_expr)
+            trigger = _cron_trigger(cron_expr)
         scheduler.add_job(
             run_backup,
             trigger,
