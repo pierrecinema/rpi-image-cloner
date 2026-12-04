@@ -203,6 +203,8 @@ Open **http://\<your-docker-host\>:8099** in your browser.
 3. Watch the live log and progress bar
 4. When done, the backup card is fully bootable — no manual steps needed
 
+The **Verlauf** (history) card shows 10 runs at a time; scroll inside the card to see older ones (up to 20).
+
 ---
 
 ### Step 8 — Set a weekly schedule (optional)

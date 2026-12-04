@@ -25,7 +25,7 @@ async def lifespan(app):
     scheduler.shutdown()
 
 
-app = FastAPI(title="Raspberry Pi Image Cloner", version="1.19.2", redirect_slashes=False, lifespan=lifespan)
+app = FastAPI(title="Raspberry Pi Image Cloner", version="1.19.3", redirect_slashes=False, lifespan=lifespan)
 
 
 # --- Models ---

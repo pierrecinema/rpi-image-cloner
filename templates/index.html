@@ -100,8 +100,8 @@ body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; c
 .log-wrap .prog { color: #fbbf24; font-weight: 600; background: rgba(251,191,36,.07); border-radius: 4px; padding: 1px 4px; }
 
 /* History */
-.hist-list { list-style: none; }
-.hist-item { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid #1e2132; font-size: 12px; }
+.hist-list { list-style: none; max-height: 320px; overflow-y: auto; padding-right: 8px; }
+.hist-item { display: flex; flex-shrink: 0; box-sizing: border-box; height: 32px; align-items: center; gap: 8px; border-bottom: 1px solid #1e2132; font-size: 12px; }
 .hist-item:last-child { border-bottom: none; }
 .badge { padding: 2px 7px; border-radius: 4px; font-size: 10px; font-weight: 600; }
 .badge.success { background: #14532d; color: #4ade80; }
